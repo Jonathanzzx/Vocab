@@ -173,10 +173,10 @@ class VocabApp:
             table.add_column("Description", style="dim")
 
             table.add_row("[1]", "Export vocabulary to CSV", "CSV File", "Export all or focused deck words")
-            table.add_row("[2]", "Export vocabulary to JSON", "JSON File", "Full export with SRS metadata")
+            table.add_row("[2]", "Export vocabulary to JSON", "JSON File", "Export words; review logs excluded")
             table.add_section()
             table.add_row("[3]", "Import vocabulary from CSV", "CSV File", "Import words and auto-assign to decks")
-            table.add_row("[4]", "Import vocabulary from JSON", "JSON File", "Restore words and review states")
+            table.add_row("[4]", "Import vocabulary from JSON", "JSON File", "Import words with fresh schedules")
             table.add_section()
             table.add_row("[5]", "Reload Curated Starter Decks", "Built-in Decks", "Restore GRE, Idioms, Tech starter decks")
             table.add_row("[6]", "Synchronize Card States", "Database Sync", "Recalculate card states from review history")
