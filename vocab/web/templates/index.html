@@ -8,6 +8,7 @@
   <title>Vocab · Learning workspace</title>
   <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}" type="image/svg+xml">
   <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+  <script src="{{ url_for('static', filename='i18n.js') }}?v=4" defer></script>
   <script src="{{ url_for('static', filename='app.js') }}" defer></script>
 </head>
 <body class="eco-app eco-vocab eco-navigation">
@@ -27,6 +28,7 @@
     <header class="topbar eco-topbar">
       <div><span class="breadcrumb">Workspace</span><span class="slash">/</span><span id="page-label">Overview</span></div>
       <div class="scope">
+        <button type="button" class="button small ghost lang-toggle-btn" id="lang-toggle" title="切换为中文 / Switch to Chinese" aria-label="Switch language">中文</button>
         <button class="button small ghost topbar-shortcuts-btn" data-action="shortcuts-help" title="Keyboard move set (?)">Move set <kbd>?</kbd></button>
         <label for="deck-scope">Deck</label>
         <select id="deck-scope"><option value="">All decks</option></select>
