@@ -100,3 +100,49 @@ def test_json_export_and_import(populated_db):
     finally:
         if os.path.exists(json_path):
             os.remove(json_path)
+
+
+def test_csv_export_has_bom_and_neutralizes_formulas(tmp_path):
+    db = Database(str(tmp_path / "src.db"))
+    gid = db.create_group("Security", "Formula guard")
+    db.add_word(gid, "=1+1", "@SUM(A1:A2)", example="-danger", mnemonic="+note")
+    csv_path = tmp_path / "out.csv"
+    DataExporter.export_to_csv(db, str(csv_path))
+    raw = csv_path.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")
+    text = raw.decode("utf-8-sig")
+    assert "'=1+1" in text
+    assert "'@SUM(A1:A2)" in text
+    assert "'-danger" in text
+    assert "'+note" in text
+
+
+def test_unified_csv_aliases_case_insensitive_and_blank_rows(tmp_path):
+    db = Database(str(tmp_path / "dst.db"))
+    csv_path = tmp_path / "mixed.csv"
+    csv_path.write_text(
+        "\ufeffGroup,Word,DEF,Part of Speech,Pronunciation,Sentence,Hint,Tag\r\n"
+        "Mix,hello,你好,interj,/həˈloʊ/,Hello there!,Wave,greeting\r\n"
+        "Mix,,missing,,,,,,\r\n"
+        "\r\n",
+        encoding="utf-8",
+    )
+    g_cnt, w_cnt = DataExporter.import_from_csv(db, str(csv_path))
+    assert (g_cnt, w_cnt) == (1, 1)
+    w = db.get_words(search="hello")[0]
+    assert (w.definition, w.pos, w.phonetic, w.example, w.mnemonic, w.tags) == (
+        "你好", "interj", "/həˈloʊ/", "Hello there!", "Wave", "greeting"
+    )
+
+
+def test_sqlite_backup_preserves_review_logs(tmp_path):
+    db = Database(str(tmp_path / "live.db"))
+    gid = db.create_group("Core", "Backup test")
+    wid = db.add_word(gid, "resilient", "able to recover quickly")
+    db.log_review(wid, grade=3, review_mode="flashcard", scheduled_days=1.0, thought_time_seconds=2.5)
+    backup_path = tmp_path / "snapshot.db"
+    DataExporter.export_sqlite_backup(db, str(backup_path))
+
+    restored = Database(str(backup_path))
+    assert restored.count_words() == 1
+    assert len(restored.get_word_review_logs(wid)) == 1

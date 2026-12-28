@@ -1,13 +1,41 @@
 """
-Import and export utilities for vocabulary data (CSV and JSON).
+Import and export utilities for vocabulary data (CSV, JSON, and SQLite backup).
 """
 from __future__ import annotations
 import csv
-import json
 import io
+import json
 import os
-from typing import List, Dict, Any, Tuple
+import sqlite3
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Tuple
 from vocab.db import Database
+
+
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _neutralize_csv_cell(value: Any) -> str:
+    """Prefix leading formula characters so spreadsheets treat cells as text."""
+    text = "" if value is None else str(value)
+    if text and text[0] in _CSV_FORMULA_PREFIXES:
+        return "'" + text
+    return text
+
+
+def _coerce_text(value: Any, field: str, *, required: bool = False, maximum: int = 10000) -> str:
+    if value is None:
+        if required:
+            raise ValueError(f"{field.replace('_', ' ').title()} must be nonempty text (up to {maximum} characters).")
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"{field.replace('_', ' ').title()} must be text (up to {maximum} characters).")
+    cleaned = value.strip()
+    if len(cleaned) > maximum or (required and not cleaned):
+        raise ValueError(
+            f"{field.replace('_', ' ').title()} must be {'nonempty ' if required else ''}text (up to {maximum} characters)."
+        )
+    return cleaned
 
 
 class DataExporter:
@@ -57,168 +85,216 @@ class DataExporter:
 
     @staticmethod
     def export_to_csv(db: Database, filepath: str, group_id: int | None = None) -> int:
-        """Exports words to a clean CSV file."""
+        """Exports words to a UTF-8 CSV file with BOM for Excel compatibility."""
         words = db.get_words(group_id=group_id, limit=db.count_words(group_id=group_id))
         os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
 
-        with open(filepath, "w", newline="", encoding="utf-8") as f:
+        with open(filepath, "w", newline="", encoding="utf-8-sig") as f:
             writer = csv.writer(f)
             writer.writerow(["group", "word", "pos", "phonetic", "definition", "example", "mnemonic", "tags"])
             for w in words:
                 writer.writerow([
-                    w.group_name or "",
-                    w.word,
-                    w.pos,
-                    w.phonetic,
-                    w.definition,
-                    w.example,
-                    w.mnemonic,
-                    w.tags
+                    _neutralize_csv_cell(w.group_name or ""),
+                    _neutralize_csv_cell(w.word),
+                    _neutralize_csv_cell(w.pos),
+                    _neutralize_csv_cell(w.phonetic),
+                    _neutralize_csv_cell(w.definition),
+                    _neutralize_csv_cell(w.example),
+                    _neutralize_csv_cell(w.mnemonic),
+                    _neutralize_csv_cell(w.tags),
                 ])
         return len(words)
 
     @staticmethod
-    def import_from_json(db: Database, filepath: str) -> Tuple[int, int]:
-        """
-        Imports groups and words from a JSON file.
-        Returns (groups_added, words_added).
-        """
-        with open(filepath, "r", encoding="utf-8") as f:
-            data = json.load(f)
+    def export_sqlite_backup(db: Database, filepath: str) -> str:
+        """Creates a consistent SQLite backup snapshot safe under WAL mode."""
+        if db.db_path == ":memory:":
+            raise ValueError("In-memory database cannot be backed up to a file.")
+        os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
+        src = sqlite3.connect(db.db_path, timeout=15.0)
+        dst = sqlite3.connect(filepath, timeout=15.0)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        return filepath
 
+    @staticmethod
+    def normalize_json_decks(data: Any) -> List[Dict[str, Any]]:
+        """Validates and normalizes a list of decks, coercing null optional fields to ''."""
         if not isinstance(data, list):
-            raise ValueError("Invalid JSON format: root element must be a list of groups.")
+            raise ValueError("Invalid JSON format: root element must be a list of decks.")
 
+        normalized: List[Dict[str, Any]] = []
+        for deck in data:
+            if not isinstance(deck, dict) or not isinstance(deck.get("words"), list):
+                raise ValueError("Each deck needs a words list.")
+            group_name = _coerce_text(deck.get("group_name"), "group_name", required=True, maximum=100)
+            description = _coerce_text(deck.get("description"), "description")
+            color = _coerce_text(deck.get("color"), "color") or "cyan"
+            words_out: List[Dict[str, str]] = []
+            for word in deck["words"]:
+                if not isinstance(word, dict):
+                    raise ValueError("Each word must be an object.")
+                words_out.append({
+                    "word": _coerce_text(word.get("word"), "word", required=True, maximum=500),
+                    "definition": _coerce_text(word.get("definition"), "definition", required=True),
+                    "phonetic": _coerce_text(word.get("phonetic"), "phonetic"),
+                    "pos": _coerce_text(word.get("pos"), "pos"),
+                    "example": _coerce_text(word.get("example"), "example"),
+                    "mnemonic": _coerce_text(word.get("mnemonic"), "mnemonic"),
+                    "tags": _coerce_text(word.get("tags"), "tags"),
+                })
+            normalized.append({
+                "group_name": group_name,
+                "description": description,
+                "color": color,
+                "words": words_out,
+            })
+        return normalized
+
+    @staticmethod
+    def parse_csv_text(
+        content: str,
+        default_group: str = "Imported",
+        *,
+        allow_headerless: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Parses CSV text using unified case-insensitive headers and aliases."""
+        text = content.lstrip("\ufeff")
+        reader = csv.reader(io.StringIO(text))
+        header = next(reader, None)
+        if not header:
+            return []
+
+        col_map = {col.strip().lower(): idx for idx, col in enumerate(header)}
+
+        def column(*names: str) -> int | None:
+            return next((col_map[name] for name in names if name in col_map), None)
+
+        group_idx = column("group")
+        word_idx = column("word")
+        def_idx = column("definition", "meaning", "def")
+        pos_idx = column("pos", "part of speech")
+        phonetic_idx = column("phonetic", "pronunciation")
+        example_idx = column("example", "sentence")
+        mnemonic_idx = column("mnemonic", "hint")
+        tags_idx = column("tags", "tag")
+
+        if word_idx is None or def_idx is None:
+            if allow_headerless and len(header) >= 2:
+                word_idx, def_idx = 0, 1
+            else:
+                raise ValueError("CSV needs word and definition (or meaning) columns.")
+
+        def cell(row: List[str], idx: int | None) -> str:
+            if idx is None or len(row) <= idx or row[idx] is None:
+                return ""
+            return row[idx].strip()
+
+        decks: Dict[str, List[Dict[str, str]]] = {}
+        for row in reader:
+            if not row or len(row) <= word_idx:
+                continue
+            term = cell(row, word_idx)
+            definition = cell(row, def_idx)
+            if not term or not definition:
+                continue
+            gname = cell(row, group_idx) or default_group
+            decks.setdefault(gname, []).append({
+                "word": term,
+                "definition": definition,
+                "pos": cell(row, pos_idx),
+                "phonetic": cell(row, phonetic_idx),
+                "example": cell(row, example_idx),
+                "mnemonic": cell(row, mnemonic_idx),
+                "tags": cell(row, tags_idx),
+            })
+
+        return [{"group_name": name, "description": "", "color": "cyan", "words": words} for name, words in decks.items()]
+
+    @staticmethod
+    def import_decks(db: Database, decks: List[Dict[str, Any]]) -> Tuple[int, int]:
+        """Batch-imports normalized deck dicts in a single SQLite write pass."""
         groups_added = 0
         words_added = 0
-        existing_groups = {g.name.lower(): g for g in db.get_groups()}
+        now_iso = datetime.now(timezone.utc).isoformat()
+        existing_groups = {g.name.lower(): g.id for g in db.get_groups()}
 
-        for item in data:
-            group_name = item.get("group_name", "Imported").strip()
-            if not group_name:
-                group_name = "Imported"
+        with db.get_connection() as conn:
+            cursor = conn.cursor()
+            for item in decks:
+                group_name = _coerce_text(item.get("group_name") or "Imported", "group_name", required=True, maximum=100)
+                key = group_name.lower()
+                if key in existing_groups:
+                    gid = existing_groups[key]
+                else:
+                    cursor.execute(
+                        "INSERT INTO groups (name, description, color, created_at) VALUES (?, ?, ?, ?)",
+                        (
+                            group_name,
+                            _coerce_text(item.get("description"), "description"),
+                            _coerce_text(item.get("color"), "color") or "cyan",
+                            now_iso,
+                        ),
+                    )
+                    gid = cursor.lastrowid
+                    existing_groups[key] = gid
+                    groups_added += 1
 
-            if group_name.lower() in existing_groups:
-                gid = existing_groups[group_name.lower()].id
-            else:
-                gid = db.create_group(
-                    name=group_name,
-                    description=item.get("description", ""),
-                    color=item.get("color", "cyan")
-                )
-                groups_added += 1
-                # Update cache
-                fresh_group = db.get_group_by_id(gid)
-                if fresh_group:
-                    existing_groups[group_name.lower()] = fresh_group
+                cursor.execute("SELECT LOWER(word) FROM words WHERE group_id = ?", (gid,))
+                existing_words = {row[0] for row in cursor.fetchall()}
 
-            existing_words = {w.word.lower() for w in db.get_words(group_id=gid, limit=db.count_words(group_id=gid))}
+                batch = []
+                for w in item.get("words", []):
+                    term = _coerce_text(w.get("word"), "word", maximum=500)
+                    definition = _coerce_text(w.get("definition"), "definition")
+                    if not term or not definition or term.lower() in existing_words:
+                        continue
+                    existing_words.add(term.lower())
+                    batch.append((
+                        gid,
+                        term,
+                        definition,
+                        _coerce_text(w.get("phonetic"), "phonetic"),
+                        _coerce_text(w.get("pos"), "pos"),
+                        _coerce_text(w.get("example"), "example"),
+                        _coerce_text(w.get("mnemonic"), "mnemonic"),
+                        _coerce_text(w.get("tags"), "tags"),
+                        "new",
+                        now_iso,
+                        now_iso,
+                    ))
 
-            for w in item.get("words", []):
-                term = w.get("word", "").strip()
-                if not term or term.lower() in existing_words:
-                    continue
+                if batch:
+                    cursor.executemany(
+                        """
+                        INSERT INTO words (
+                            group_id, word, definition, phonetic, pos,
+                            example, mnemonic, tags, state, created_at, due_date
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        batch,
+                    )
+                    words_added += len(batch)
 
-                db.add_word(
-                    group_id=gid,
-                    word=term,
-                    definition=w.get("definition", "").strip(),
-                    phonetic=w.get("phonetic", "").strip(),
-                    pos=w.get("pos", "").strip(),
-                    example=w.get("example", "").strip(),
-                    mnemonic=w.get("mnemonic", "").strip(),
-                    tags=w.get("tags", "").strip()
-                )
-                existing_words.add(term.lower())
-                words_added += 1
+            conn.commit()
 
         return groups_added, words_added
 
     @staticmethod
-    def import_from_csv(db: Database, filepath: str, default_group: str = "Imported") -> Tuple[int, int]:
-        """
-        Imports words from CSV.
-        Expected columns: group, word, pos, phonetic, definition, example, mnemonic, tags
-        (Or minimal: word, definition)
-        Returns (groups_added, words_added).
-        """
-        groups_added = 0
-        words_added = 0
-        existing_groups = {g.name.lower(): g for g in db.get_groups()}
-
+    def import_from_json(db: Database, filepath: str) -> Tuple[int, int]:
+        """Imports groups and words from a JSON file with fresh learning schedules."""
         with open(filepath, "r", encoding="utf-8-sig") as f:
-            reader = csv.reader(f)
-            header = next(reader, None)
-            if not header:
-                return 0, 0
+            data = json.load(f)
+        normalized = DataExporter.normalize_json_decks(data)
+        return DataExporter.import_decks(db, normalized)
 
-            # Normalize header column mapping
-            col_map = {col.strip().lower(): idx for idx, col in enumerate(header)}
-            group_idx = col_map.get("group")
-            word_idx = col_map.get("word")
-            def column(*names):
-                return next((col_map[name] for name in names if name in col_map), None)
-            def_idx = column("definition", "meaning", "def")
-            pos_idx = column("pos", "part of speech")
-            phonetic_idx = column("phonetic", "pronunciation")
-            example_idx = column("example", "sentence")
-            mnemonic_idx = column("mnemonic", "hint")
-            tags_idx = column("tags", "tag")
-
-            if word_idx is None or def_idx is None:
-                # If header is just data or simple 2 columns: word, definition
-                if len(header) >= 2:
-                    word_idx = 0
-                    def_idx = 1
-                else:
-                    raise ValueError("CSV must have at least 'word' and 'definition' columns.")
-
-            cache_words_per_group: Dict[int, set] = {}
-
-            for row in reader:
-                if not row or len(row) <= word_idx:
-                    continue
-
-                term = row[word_idx].strip()
-                definition = row[def_idx].strip() if len(row) > def_idx else ""
-                if not term or not definition:
-                    continue
-
-                gname = (row[group_idx].strip() if group_idx is not None and len(row) > group_idx else "") or default_group
-                gname_lower = gname.lower()
-
-                if gname_lower in existing_groups:
-                    gid = existing_groups[gname_lower].id
-                else:
-                    gid = db.create_group(name=gname)
-                    groups_added += 1
-                    fresh_group = db.get_group_by_id(gid)
-                    if fresh_group:
-                        existing_groups[gname_lower] = fresh_group
-
-                if gid not in cache_words_per_group:
-                    cache_words_per_group[gid] = {w.word.lower() for w in db.get_words(group_id=gid, limit=db.count_words(group_id=gid))}
-
-                if term.lower() in cache_words_per_group[gid]:
-                    continue
-
-                pos = row[pos_idx].strip() if pos_idx is not None and len(row) > pos_idx else ""
-                phonetic = row[phonetic_idx].strip() if phonetic_idx is not None and len(row) > phonetic_idx else ""
-                example = row[example_idx].strip() if example_idx is not None and len(row) > example_idx else ""
-                mnemonic = row[mnemonic_idx].strip() if mnemonic_idx is not None and len(row) > mnemonic_idx else ""
-                tags = row[tags_idx].strip() if tags_idx is not None and len(row) > tags_idx else ""
-
-                db.add_word(
-                    group_id=gid,
-                    word=term,
-                    definition=definition,
-                    phonetic=phonetic,
-                    pos=pos,
-                    example=example,
-                    mnemonic=mnemonic,
-                    tags=tags
-                )
-                cache_words_per_group[gid].add(term.lower())
-                words_added += 1
-
-        return groups_added, words_added
+    @staticmethod
+    def import_from_csv(db: Database, filepath: str, default_group: str = "Imported") -> Tuple[int, int]:
+        """Imports words from a UTF-8 CSV file with unified header/alias handling."""
+        with open(filepath, "r", encoding="utf-8-sig") as f:
+            content = f.read()
+        decks = DataExporter.parse_csv_text(content, default_group=default_group, allow_headerless=True)
+        return DataExporter.import_decks(db, decks)

@@ -603,12 +603,13 @@ async function settings() {
       <section id="vocab-settings-export" class="eco-tab-panel eco-form-section" role="tabpanel" aria-labelledby="vocab-settings-export-tab" hidden>
         <h2>Export vocabulary</h2><p>Download a deck or your entire library. Files are compatible with terminal imports.</p>
         <form id="export-form"><label>Deck<select name="group_id">${options()}</select></label><label>Format<select name="format"><option value="json">JSON</option><option value="csv">CSV</option></select></label><button class="button secondary">Download export</button></form>
-        <p class="help">Vocabulary imports start with new schedules. For a complete backup including review history, copy the database file while the apps are closed.</p>
+        <p class="help">Vocabulary imports start with new schedules. CSV exports include a UTF-8 BOM for Excel.</p>
+        <div class="eco-form-section"><h3>Full database backup</h3><p>Download a consistent SQLite snapshot (<code>.db</code>) including all decks, words, review history, schedules, and settings.</p><button class="button secondary" type="button" data-action="backup-db">Download backup (.db)</button></div>
       </section>
       <section id="vocab-settings-import" class="eco-tab-panel eco-form-section" role="tabpanel" aria-labelledby="vocab-settings-import-tab" hidden>
-        <h2>Import vocabulary</h2><p>Upload a UTF-8 CSV or JSON file, up to 5 MB. Existing words in the same deck are skipped.</p>
+        <h2>Import vocabulary</h2><p>Upload a UTF-8 CSV or JSON file, up to 50 MB. Existing words in the same deck are skipped.</p>
         <form id="import-form"><label>Vocabulary file<input name="file" type="file" accept=".csv,.json" required></label><button class="button">Import words</button></form>
-        <p class="help">CSV columns: <code>group, word, definition, phonetic, pos, example, mnemonic, tags</code>. Only word and definition are required.</p>
+        <p class="help">CSV headers are case-insensitive: <code>group, word, definition, phonetic, pos, example, mnemonic, tags</code> (aliases like <code>meaning</code> or <code>def</code> also work). Only word and definition are required.</p>
       </section>
       <section id="vocab-settings-maintenance" class="eco-tab-panel eco-form-section" role="tabpanel" aria-labelledby="vocab-settings-maintenance-tab" hidden>
         <h2>Library maintenance</h2>
@@ -992,6 +993,25 @@ document.addEventListener('click', event => {
       await route();
       toast(Object.entries(r).map(([k, v]) => `${k.replaceAll('_', ' ')}: ${v}`).join(' · '));
     }
+    else if (action === 'backup-db') {
+      const response = await fetch('/api/backup');
+      if (!response.ok) {
+        let msg = `Backup failed (${response.status}).`;
+        try { msg = (await response.json()).error || msg; } catch {}
+        throw new Error(msg);
+      }
+      const blob = await response.blob();
+      const cd = response.headers.get('Content-Disposition') || '';
+      const m = cd.match(/filename="?([^"]+)"?/i);
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = m ? m[1] : 'vocab-backup.db';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+      toast('Full database backup downloaded.');
+    }
     else if (action === 'delete-check') {
       if (!confirm('Delete this vocabulary-check result?')) return;
       await api(`checks/${id}`, { method: 'DELETE' });
@@ -1081,12 +1101,26 @@ document.addEventListener('submit', event => {
       toast('Deck saved.');
     }
     else if (form.id === 'export-form') {
+      const response = await fetch(`/api/export?${new URLSearchParams(values)}`);
+      if (!response.ok) {
+        let msg = `Export failed (${response.status}).`;
+        try { msg = (await response.json()).error || msg; } catch {}
+        throw new Error(msg);
+      }
+      const blob = await response.blob();
       const a = document.createElement('a');
-      a.href = `/api/export?${new URLSearchParams(values)}`;
-      a.download = '';
+      a.href = URL.createObjectURL(blob);
+      a.download = `vocab-export.${values.format === 'csv' ? 'csv' : 'json'}`;
+      document.body.appendChild(a);
       a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     }
     else if (form.id === 'import-form') {
+      const file = form.elements.file?.files?.[0];
+      if (file && file.size > 50 * 1024 * 1024) {
+        throw new Error('File exceeds the 50 MB upload limit.');
+      }
       const r = await api('import', { method: 'POST', form: new FormData(form) });
       await refreshGroups();
       await route();

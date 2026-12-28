@@ -270,6 +270,55 @@ def test_csv_import_unicode_export_and_duplicate_handling(web):
     assert "attachment" in c.get("/api/export?format=csv").headers["Content-Disposition"]
 
 
+def test_web_import_accepts_case_insensitive_csv_blank_rows_and_null_json(web):
+    app, c, headers, db = web[:4]
+    assert app.config["MAX_CONTENT_LENGTH"] >= 50 * 1024 * 1024
+
+    csv_data = (
+        "\ufeffGroup,Word,Meaning,Sentence\r\n"
+        "AliasDeck,salient,突出的,A salient point.\r\n"
+        "AliasDeck,,should skip,\r\n"
+    ).encode("utf-8")
+    r_csv = c.post("/api/import", headers=headers, data={"file": (io.BytesIO(csv_data), "alias.csv")})
+    assert r_csv.status_code == 200, r_csv.json
+    assert r_csv.json == {"groups_added": 1, "words_added": 1}
+    assert db.get_words(search="salient")[0].example == "A salient point."
+
+    json_data = json.dumps([
+        {
+            "group_name": "NullDeck",
+            "description": None,
+            "color": None,
+            "words": [{"word": "lucid", "definition": "clear", "phonetic": None, "example": None}],
+        }
+    ]).encode("utf-8")
+    r_json = c.post("/api/import", headers=headers, data={"file": (io.BytesIO(json_data), "null.json")})
+    assert r_json.status_code == 200, r_json.json
+    assert r_json.json == {"groups_added": 1, "words_added": 1}
+
+
+def test_web_export_csv_bom_and_backup_endpoint(web, tmp_path):
+    c, headers, db, gid = web[1:5]
+    wid = db.add_word(gid, "=formula", "危险公式")
+    db.log_review(wid, grade=3, review_mode="flashcard", scheduled_days=1.0, thought_time_seconds=2.0)
+
+    exp_csv = c.get("/api/export?format=csv")
+    assert exp_csv.status_code == 200
+    assert exp_csv.data.startswith(b"\xef\xbb\xbf")
+    assert "charset=utf-8" in exp_csv.headers["Content-Type"].lower()
+    assert "'=formula" in exp_csv.data.decode("utf-8-sig")
+
+    backup_resp = c.get("/api/backup")
+    assert backup_resp.status_code == 200
+    assert "attachment" in backup_resp.headers["Content-Disposition"]
+    assert backup_resp.headers["Content-Disposition"].endswith(".db") or ".db\"" in backup_resp.headers["Content-Disposition"]
+    snap = tmp_path / "downloaded.db"
+    snap.write_bytes(backup_resp.data)
+    restored = Database(str(snap))
+    assert restored.count_words() == db.count_words()
+    assert len(restored.get_word_review_logs(wid)) == 1
+
+
 @pytest.mark.parametrize("data", [
     [{"group_name": "Valid", "words": [{"word": "x", "definition": "y"}]}, {"group_name": "Invalid", "words": [{}]}],
     {"wrong": "root"}, [{"group_name": "Deck", "words": ["not an object"]}],

@@ -43,7 +43,7 @@ def create_app(db_path=None, *, testing=False, seed=True, cookie_secure=False):
     app.json = JSONProvider(app)
     app.json.sort_keys = False
     app.config.update(SECRET_KEY=secrets.token_hex(32), TESTING=testing,
-        MAX_CONTENT_LENGTH=5 * 1024 * 1024, SESSION_COOKIE_SAMESITE="Strict",
+        MAX_CONTENT_LENGTH=50 * 1024 * 1024, SESSION_COOKIE_SAMESITE="Strict",
         SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SECURE=bool(cookie_secure),
         TRUSTED_HOSTS=["localhost", "127.0.0.1", "[::1]"])
     db = WebDatabase(db_path)
@@ -361,7 +361,23 @@ def create_app(db_path=None, *, testing=False, seed=True, cookie_secure=False):
             getattr(DataExporter, f"export_to_{fmt}")(db, str(path), gid)
             content = path.read_bytes()
         return send_file(io.BytesIO(content), as_attachment=True, download_name=f"vocab-export.{fmt}",
-            mimetype="application/json" if fmt == "json" else "text/csv")
+            mimetype="application/json" if fmt == "json" else "text/csv; charset=utf-8")
+
+    @app.get("/api/backup")
+    def backup():
+        """Download a consistent WAL-safe SQLite snapshot including review history."""
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        filename = f"vocab-backup-{stamp}.db"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / filename
+            DataExporter.export_sqlite_backup(db, str(path))
+            content = path.read_bytes()
+        return send_file(
+            io.BytesIO(content),
+            as_attachment=True,
+            download_name=filename,
+            mimetype="application/x-sqlite3",
+        )
 
     @app.post("/api/import")
     def import_words():
@@ -370,39 +386,15 @@ def create_app(db_path=None, *, testing=False, seed=True, cookie_secure=False):
             raise BadRequest("Select a CSV or JSON file.")
         try:
             content = upload.read().decode("utf-8-sig")
-            if upload.filename.lower().endswith(".csv"):
-                reader = csv.DictReader(io.StringIO(content))
-                if not reader.fieldnames or "word" not in reader.fieldnames or not ({"definition", "meaning"} & set(reader.fieldnames)):
-                    raise ValueError("CSV needs word and definition (or meaning) columns.")
-                decks = {}
-                for row in reader:
-                    name = row.get("group") or "Imported"
-                    words = decks.setdefault(name, [])
-                    words.append({**{k: row.get(k) or "" for k in ("word", "phonetic", "pos", "example", "mnemonic", "tags")},
-                                  "definition": row.get("definition") or row.get("meaning") or ""})
-                data = [{"group_name": name, "words": words} for name, words in decks.items()]
-            elif upload.filename.lower().endswith(".json"):
-                data = json.loads(content)
+            lower_name = upload.filename.lower()
+            if lower_name.endswith(".csv"):
+                decks = DataExporter.parse_csv_text(content)
+            elif lower_name.endswith(".json"):
+                decks = DataExporter.normalize_json_decks(json.loads(content))
             else:
                 raise ValueError("Choose a CSV or JSON file.")
-            if not isinstance(data, list):
-                raise ValueError("JSON must contain a list of decks.")
-            for deck in data:
-                if not isinstance(deck, dict) or not isinstance(deck.get("words"), list):
-                    raise ValueError("Each deck needs a words list.")
-                text(deck, "group_name", True, 100)
-                for key in ("description", "color"):
-                    text(deck, key)
-                for word in deck["words"]:
-                    if not isinstance(word, dict):
-                        raise ValueError("Each word must be an object.")
-                    for key in ("word", "definition", "phonetic", "pos", "example", "mnemonic", "tags"):
-                        text(word, key, key in ("word", "definition"), 500 if key == "word" else 10000)
-            with tempfile.TemporaryDirectory() as directory:
-                path = Path(directory) / "import.json"
-                path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-                with db.transaction():
-                    groups_added, words_added = DataExporter.import_from_json(db, str(path))
+            with db.transaction():
+                groups_added, words_added = DataExporter.import_decks(db, decks)
             bump_revision()
             return jsonify(groups_added=groups_added, words_added=words_added)
         except (ValueError, UnicodeError) as error:
