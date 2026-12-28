@@ -70,7 +70,7 @@
     'Opening your workspace…': '正在打开工作区…',
     'Loading your workspace…': '正在加载工作区…',
     'Loading settings…': '正在加载设置…',
-    'Built for deliberate practice.': '为刻意练习而设计。',
+    'Built for deliberate practice.': '专为专注练习打造。',
     'SM-2 scheduling · Research notes': 'SM-2 调度算法 · 研究说明',
     'Settings': '设置',
     'Close dialog': '关闭窗口',
